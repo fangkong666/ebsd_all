@@ -1,0 +1,22 @@
+# EBSD超分辨率项目依赖
+
+# 深度学习框架
+torch==2.1.2
+torchvision==0.16.2
+transformers==4.35.2
+
+# 数值计算
+numpy==1.26.4
+scipy==1.15.3
+
+# 图像处理
+scikit-image==0.25.2
+opencv-python==4.8.1.78
+Pillow==11.0.0
+
+# 数据处理
+h5py==3.14.0
+matplotlib==3.10.5
+
+# 训练工具
+tqdm==4.67.1
