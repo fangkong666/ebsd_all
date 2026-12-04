@@ -13,7 +13,9 @@ class Config:
     val_lr_dir   = os.path.join(data_root, 'val/lr')
     test_hr_dir  = os.path.join(data_root, 'test/hr')
     test_lr_dir  = os.path.join(data_root, 'test/lr')
-    resume_checkpoint = '/root/ebsd_new/best_model.pth'  # 设为 None 则从头训练
+    # None 从头训练，'./checkpoints/latest.pt' 恢复完整训练状态。
+    # 旧版纯权重 .pth 文件用于从第 1 轮开始微调。
+    resume_checkpoint = '/root/ebsd_new/best_model.pth'
 
     # ── 数据维度 ────────────────────────────────────────────────
     scale_factor  = 4
