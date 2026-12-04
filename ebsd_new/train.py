@@ -3,9 +3,13 @@
 """
 import os
 import csv
+import math
 import logging
+import random
+import tempfile
 from datetime import datetime
 
+import numpy as np
 import torch
 import torch.optim as optim
 from tqdm import tqdm
@@ -55,15 +59,61 @@ class CSVLogger:
               "val_total",   "val_bcc",   "val_hcp",   "val_grad",
               "is_best"]
 
-    def __init__(self, path):
+    def __init__(self, path, history=()):
         self.path = path
         with open(path, "w", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, self.FIELDS).writeheader()
+            writer = csv.DictWriter(f, self.FIELDS)
+            writer.writeheader()
+            for row in history:
+                writer.writerow(self.format_row(row))
+
+    @staticmethod
+    def format_row(row):
+        return {k: (f"{v:.6f}" if isinstance(v, float) else v) for k, v in row.items()}
 
     def write(self, **kw):
-        row = {k: (f"{v:.6f}" if isinstance(v, float) else v) for k, v in kw.items()}
         with open(self.path, "a", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, self.FIELDS).writerow(row)
+            csv.DictWriter(f, self.FIELDS).writerow(self.format_row(kw))
+
+
+def atomic_torch_save(value, path):
+    """Replace a checkpoint only after its complete contents reach disk."""
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)), prefix=".checkpoint-",
+                                         delete=False) as stream:
+            staging = stream.name
+            torch.save(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staging, path)
+    finally:
+        if staging is not None and os.path.exists(staging):
+            os.remove(staging)
+
+
+def capture_rng_state():
+    numpy_state = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:]),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def restore_rng_state(state, logger):
+    random.setstate(state["python"])
+    numpy_state = state["numpy"]
+    np.random.set_state((numpy_state[0], np.asarray(numpy_state[1], dtype=np.uint32),
+                         *numpy_state[2:]))
+    torch.set_rng_state(state["torch"])
+    cuda_state = state["cuda"]
+    if cuda_state and torch.cuda.is_available():
+        if len(cuda_state) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(cuda_state)
+        else:
+            logger.warning("CUDA 设备数量已变化，无法恢复全部 CUDA 随机数状态。")
 
 
 # ======================================================================
@@ -95,8 +145,7 @@ def validate(model, loader, criterion, device):
 def main():
     log_dir    = getattr(config, 'log_dir', 'logs')
     logger     = setup_logger(log_dir)
-    ts         = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_logger = CSVLogger(os.path.join(log_dir, f"metrics_{ts}.csv"))
+    ts         = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
     # 打印完整损失配置
     logger.info("=" * 60)
@@ -124,27 +173,50 @@ def main():
     val_loader   = get_dataloader(config, mode='val')
     logger.info(f"训练 {len(train_loader)} batch | 验证 {len(val_loader)} batch")
 
-    # model     = MultiModalSRNet(config).to(device)
-    # criterion = EBSDCombinedLoss(config).to(device)
-    # optimizer = optim.Adam(model.parameters(), lr=config.learning_rate)
     model     = MultiModalSRNet(config).to(device)
     criterion = EBSDCombinedLoss(config).to(device)
     optimizer = optim.Adam(model.parameters(), lr=config.learning_rate)
 
     # ── 断点续训 ──────────────────────────────────────────────────
+    start_epoch, best_val, best_model, history = 1, float('inf'), None, []
     resume = getattr(config, 'resume_checkpoint', None)
     if resume and os.path.exists(resume):
-        model.load_state_dict(torch.load(resume, map_location=device))
-        logger.info(f"已加载断点权重: {resume}")
+        state = torch.load(resume, map_location='cpu', weights_only=True)
+        if isinstance(state, dict) and 'model' in state and 'optimizer' in state:
+            completed_epoch = int(state['epoch'])
+            history = state['history']
+            if (state.get('progress') is not None or completed_epoch < 1
+                    or [int(row['epoch']) for row in history] != list(range(1, completed_epoch + 1))):
+                raise ValueError("需要完整 epoch 的训练断点及连续的指标历史。")
+            best_val, best_model = float(state['best_loss']), state['best_model']
+            if (not math.isfinite(best_val) or best_model is None
+                    or best_val != min(float(row['val_total']) for row in history)):
+                raise ValueError("断点中的最佳验证损失与历史不一致。")
+            model.load_state_dict(state['model'])
+            optimizer.load_state_dict(state['optimizer'])
+            start_epoch = completed_epoch + 1
+            if 'rng_state' in state:
+                restore_rng_state(state['rng_state'], logger)
+            else:
+                logger.warning("旧完整断点没有随机数状态，无法恢复原随机序列。")
+            # Repair derived outputs if the prior run stopped after committing latest.pt.
+            atomic_torch_save(best_model, os.path.join(config.checkpoint_dir, 'best_model.pth'))
+            if completed_epoch % config.save_freq == 0:
+                atomic_torch_save(model.state_dict(), os.path.join(
+                    config.checkpoint_dir, f'model_ep{completed_epoch}.pth'))
+            logger.info(f"已恢复完整训练状态: {resume}，下一轮 {start_epoch}，best_val={best_val:.6f}")
+            del state
+        else:
+            model.load_state_dict(state)
+            logger.warning(f"{resume} 只含模型权重，将从第 1 轮开始微调；优化器和历史重新初始化。")
     else:
         logger.info("从头开始训练")
+    csv_logger = CSVLogger(os.path.join(log_dir, f"metrics_{ts}.csv"), history)
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
     logger.info(f"模型参数: {total_params:.2f} M")
-    logger.info(f"训练 {config.num_epochs} epochs，lr={config.learning_rate}")
+    logger.info(f"训练 {config.num_epochs} epochs，lr={optimizer.param_groups[0]['lr']}")
 
-    best_val = float('inf')
-
-    for epoch in range(1, config.num_epochs + 1):
+    for epoch in range(start_epoch, config.num_epochs + 1):
         model.train()
         acc = dict(total=0., bcc=0., hcp=0., grad=0.)
 
@@ -177,6 +249,8 @@ def main():
         n  = len(train_loader)
         tr = {k: v / n for k, v in acc.items()}
         vl = validate(model, val_loader, criterion, device)
+        if not all(math.isfinite(value) for value in (*tr.values(), *vl.values())):
+            raise RuntimeError(f"第 {epoch} 轮出现非有限损失，保留上一个完整训练断点。")
 
         logger.info(
             f"Ep[{epoch:>4d}/{config.num_epochs}]  "
@@ -189,22 +263,32 @@ def main():
         is_best = vl['total'] < best_val
         if is_best:
             best_val = vl['total']
-            torch.save(model.state_dict(),
-                       os.path.join(config.checkpoint_dir, 'best_model.pth'))
-            logger.info(f"  ✓ best_val={best_val:.6f}  →  best_model.pth")
+            best_model = {name: value.detach().cpu().clone()
+                          for name, value in model.state_dict().items()}
 
-        csv_logger.write(
-            epoch=epoch,
-            train_total=tr['total'], train_bcc=tr['bcc'],
-            train_hcp=tr['hcp'],    train_grad=tr['grad'],
-            val_total=vl['total'],  val_bcc=vl['bcc'],
-            val_hcp=vl['hcp'],      val_grad=vl['grad'],
-            is_best=int(is_best),
-        )
+        row = {
+            'epoch': epoch,
+            'train_total': tr['total'], 'train_bcc': tr['bcc'],
+            'train_hcp': tr['hcp'], 'train_grad': tr['grad'],
+            'val_total': vl['total'], 'val_bcc': vl['bcc'],
+            'val_hcp': vl['hcp'], 'val_grad': vl['grad'],
+            'is_best': int(is_best),
+        }
+        history.append(row)
+        # latest.pt is the source of truth. Regenerate CSV/best weights on resume.
+        atomic_torch_save({
+            'model': model.state_dict(), 'optimizer': optimizer.state_dict(),
+            'epoch': epoch, 'best_loss': best_val, 'best_model': best_model,
+            'history': history, 'rng_state': capture_rng_state(),
+        }, os.path.join(config.checkpoint_dir, 'latest.pt'))
+        if is_best:
+            atomic_torch_save(best_model, os.path.join(config.checkpoint_dir, 'best_model.pth'))
+            logger.info(f"  ✓ best_val={best_val:.6f}  →  best_model.pth")
+        csv_logger.write(**row)
 
         if epoch % config.save_freq == 0:
             ckpt = os.path.join(config.checkpoint_dir, f'model_ep{epoch}.pth')
-            torch.save(model.state_dict(), ckpt)
+            atomic_torch_save(model.state_dict(), ckpt)
             logger.info(f"  checkpoint → {ckpt}")
 
     logger.info(f"训练完成。best_val={best_val:.6f}")

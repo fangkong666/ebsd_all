@@ -267,8 +267,8 @@ def phase2_eval_all(done_list, output_root):
         gt_flat = load_quat_npz_as_wxyz(gt_path).astype(np.float64)
 
         # 归一化
-        sr_flat /= (np.linalg.norm(sr_flat, axis=1, keepdims=True) + 1e-8)
-        gt_flat /= (np.linalg.norm(gt_flat, axis=1, keepdims=True) + 1e-8)
+        sr_flat /= np.maximum(np.linalg.norm(sr_flat, axis=1, keepdims=True), 1e-8)
+        gt_flat /= np.maximum(np.linalg.norm(gt_flat, axis=1, keepdims=True), 1e-8)
 
         # ── 读取相图 ───────────────────────────────────────────────
         img      = imageio.imread(hr_phase)

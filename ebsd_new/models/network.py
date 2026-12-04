@@ -55,22 +55,38 @@ def rot_mat_to_quat(R):
     Returns:
         [B, 4, H, W]
     """
-    trace = R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2]
-
-    w2 = torch.clamp(1.0 + trace,                                        min=1e-10)
-    x2 = torch.clamp(1.0 + R[..., 0, 0] - R[..., 1, 1] - R[..., 2, 2], min=1e-10)
-    y2 = torch.clamp(1.0 - R[..., 0, 0] + R[..., 1, 1] - R[..., 2, 2], min=1e-10)
-    z2 = torch.clamp(1.0 - R[..., 0, 0] - R[..., 1, 1] + R[..., 2, 2], min=1e-10)
-
-    w = 0.5 * torch.sqrt(w2)
-    x = 0.5 * torch.sqrt(x2) * torch.sign(R[..., 2, 1] - R[..., 1, 2] + 1e-10)
-    y = 0.5 * torch.sqrt(y2) * torch.sign(R[..., 0, 2] - R[..., 2, 0] + 1e-10)
-    z = 0.5 * torch.sqrt(z2) * torch.sign(R[..., 1, 0] - R[..., 0, 1] + 1e-10)
-
-    q = torch.stack([w, x, y, z], dim=-1)
+    # Each diagonal term equals four times one squared quaternion component.
+    # Recover from the largest component so 180-degree rotations retain the
+    # relative axis signs and the selected square root stays away from zero.
+    r00, r11, r22 = R[..., 0, 0], R[..., 1, 1], R[..., 2, 2]
+    diagonal_terms = torch.stack([
+        1.0 + r00 + r11 + r22,
+        1.0 + r00 - r11 - r22,
+        1.0 - r00 + r11 - r22,
+        1.0 - r00 - r11 + r22,
+    ], dim=-1)
+    wx = R[..., 2, 1] - R[..., 1, 2]
+    wy = R[..., 0, 2] - R[..., 2, 0]
+    wz = R[..., 1, 0] - R[..., 0, 1]
+    xy = R[..., 0, 1] + R[..., 1, 0]
+    xz = R[..., 0, 2] + R[..., 2, 0]
+    yz = R[..., 1, 2] + R[..., 2, 1]
+    candidates = torch.stack([
+        torch.stack([diagonal_terms[..., 0], wx, wy, wz], dim=-1),
+        torch.stack([wx, diagonal_terms[..., 1], xy, xz], dim=-1),
+        torch.stack([wy, xy, diagonal_terms[..., 2], yz], dim=-1),
+        torch.stack([wz, xz, yz, diagonal_terms[..., 3]], dim=-1),
+    ], dim=-2)
+    largest = diagonal_terms.argmax(dim=-1, keepdim=True)
+    selected = candidates.gather(
+        dim=-2, index=largest.unsqueeze(-1).expand(*largest.shape, 4)
+    ).squeeze(-2)
+    denominator = 2.0 * torch.sqrt(
+        diagonal_terms.gather(-1, largest).clamp_min(torch.finfo(R.dtype).eps)
+    )
+    q = selected / denominator
     q = F.normalize(q, dim=-1, eps=1e-8)
-    sign = torch.sign(q[..., 0:1] + 1e-10)
-    q = q * sign
+    q = torch.where(q[..., :1] < 0.0, -q, q)
 
     return q.permute(0, 3, 1, 2)
 
